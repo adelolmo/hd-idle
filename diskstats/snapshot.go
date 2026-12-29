@@ -92,7 +92,7 @@ var scsiDiskRegex *regexp.Regexp
 var scsiPartitionRegex *regexp.Regexp
 var deviceMapperRegex *regexp.Regexp
 
-type diskHolderGetterFunc func(string, string) (string, error)
+type diskHolderGetterFunc func(string, string) ([]string, error)
 
 func init() {
 	scsiDiskRegex = regexp.MustCompile("sd[a-z]+$")
@@ -107,13 +107,14 @@ func Snapshot() []ReadWriteStats {
 	}
 	defer f.Close()
 
-	return readSnapshot(f, getDiskHolder)
+	return readSnapshot(f, getDiskHolders)
 }
 
 func readSnapshot(r io.Reader, holderGetter diskHolderGetterFunc) []ReadWriteStats {
 	diskStatsMap := make(map[string]ReadWriteStats)
 	partitionStatsMap := make(map[string]ReadWriteStats)
 	deviceMapperHolderMap := make(map[string]string)
+	shared := make(map[string]bool)
 
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
@@ -125,8 +126,18 @@ func readSnapshot(r io.Reader, holderGetter diskHolderGetterFunc) []ReadWriteSta
 		if diskStats.Type == Disk {
 			diskStatsMap[diskStats.Name] = *diskStats
 
-			if dmName, err := holderGetter(diskStats.Name, "/sys/class/block/%s/holders/"); err == nil && dmName != "" {
-				deviceMapperHolderMap[dmName] = diskStats.Name
+			if holders, err := holderGetter(diskStats.Name, "/sys/class/block/%s/holders/"); err == nil {
+				for _, name := range holders {
+					if !deviceMapperRegex.MatchString(name) {
+						continue
+					}
+					// A shared mapper cannot attribute activity to a specific disk.
+					if other, ok := deviceMapperHolderMap[name]; ok {
+						shared[other] = true
+						shared[diskStats.Name] = true
+					}
+					deviceMapperHolderMap[name] = diskStats.Name
+				}
 			}
 		} else {
 			partitionStatsMap[diskStats.Name] = *diskStats
@@ -143,7 +154,7 @@ func readSnapshot(r io.Reader, holderGetter diskHolderGetterFunc) []ReadWriteSta
 
 		switch partitionStats.Type {
 		case Partition:
-			diskName = strings.TrimRight(partitionStats.Name,"0123456789")
+			diskName = strings.TrimRight(partitionStats.Name, "0123456789")
 		case DeviceMapper:
 			if diskName, ok = deviceMapperHolderMap[partitionStats.Name]; !ok {
 				continue
@@ -153,7 +164,7 @@ func readSnapshot(r io.Reader, holderGetter diskHolderGetterFunc) []ReadWriteSta
 		}
 
 		var diskStats ReadWriteStats
-		if diskStats, ok = diskStatsMap[diskName]; !ok {
+		if diskStats, ok = diskStatsMap[diskName]; !ok || shared[diskName] {
 			continue
 		}
 		if diskStats.Type == Disk {
@@ -172,22 +183,17 @@ func readSnapshot(r io.Reader, holderGetter diskHolderGetterFunc) []ReadWriteSta
 	return toSlice(diskStatsMap)
 }
 
-func getDiskHolder(diskName, pathFormat string) (string, error) {
-	/* This returns only the first holder. In practice when using LUKS, there is only one holder */
-
+func getDiskHolders(diskName, pathFormat string) ([]string, error) {
 	holdersDir := fmt.Sprintf(pathFormat, diskName)
-	if _, err := os.Stat(holdersDir); os.IsNotExist(err) {
-		return "", err
-	}
-
 	files, err := os.ReadDir(holdersDir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
+	holders := make([]string, 0, len(files))
 	for _, file := range files {
-		return file.Name(), nil
+		holders = append(holders, file.Name())
 	}
-	return "", nil
+	return holders, nil
 }
 
 func statsForDisk(rawStats string) (*ReadWriteStats, error) {
@@ -200,7 +206,6 @@ func statsForDisk(rawStats string) (*ReadWriteStats, error) {
 		deviceType := Unknown
 		reads, _ := strconv.ParseUint(cols[readsCol], 10, 64)
 		writes, _ := strconv.ParseUint(cols[writesCol], 10, 64)
-		
 
 		if scsiDiskRegex.MatchString(name) {
 			deviceType = Disk

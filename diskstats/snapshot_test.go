@@ -24,11 +24,11 @@ import (
 	"testing"
 )
 
-func mockGetDiskHolder(diskName, format string) (string, error) {
+func mockGetDiskHolders(diskName, format string) ([]string, error) {
 	if diskName == "sdf" {
-		return "dm-4", nil
+		return []string{"dm-4"}, nil
 	}
-	return "", nil
+	return nil, nil
 }
 
 func TestTakeSnapshot(t *testing.T) {
@@ -63,7 +63,7 @@ func TestTakeSnapshot(t *testing.T) {
   65     161 sdaa1 157257 937 11371536 1617417 8304860 2117223236 17004224768 98631435 0 49649104 100248853 0 0 0 0 0 0
   65     176 sdab 54244 803 1223811 596585 368 9 3008 1051 0 342387 597828 0 0 0 0 8 191`
 
-	stats := readSnapshot(strings.NewReader(s), mockGetDiskHolder)
+	stats := readSnapshot(strings.NewReader(s), mockGetDiskHolders)
 	sort.Slice(stats, func(i, j int) bool {
 		return stats[i].Name < stats[j].Name
 	})
@@ -92,63 +92,17 @@ func TestTakeSnapshot(t *testing.T) {
 	}
 }
 
-func TestGetDiskHolder(t *testing.T) {
-	type wantParams struct {
-		name         string
-		errorMessage string
+func TestGetDiskHolders(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "%s", "holders")
+	if _, err := getDiskHolders("sda", path); !os.IsNotExist(err) {
+		t.Fatalf("Expected missing directory but found %v", err)
 	}
-	tests := []struct {
-		name       string
-		diskName   string
-		holderPath string
-		want       wantParams
-	}{
-		{
-			name:       "disk not found",
-			diskName:   "sda",
-			holderPath: "",
-			want: wantParams{
-				name:         "",
-				errorMessage: "stat /tmp/sys/class/block/sda/holders/: no such file or directory",
-			},
-		}, {
-			name:       "disk found",
-			diskName:   "sda",
-			holderPath: "/tmp/sys/class/block/sda/holders/dm-0",
-			want: wantParams{
-				name:         "dm-0",
-				errorMessage: "",
-			},
-		},
+	if err := os.MkdirAll(filepath.Join(root, "sda", "holders"), 0700); err != nil {
+		t.Fatal(err)
 	}
-	for _, test := range tests {
-		err := os.RemoveAll("/tmp/sys")
-		if err != nil {
-			panic(err)
-		}
-		t.Run(test.name, func(t *testing.T) {
-			if len(test.holderPath) > 0 {
-				if err := os.MkdirAll(filepath.Dir(test.holderPath), 0770); err != nil {
-					panic(err)
-				}
-				_, err := os.Create(test.holderPath)
-				if err != nil {
-					panic(err)
-				}
-			}
-			got, err := getDiskHolder(test.diskName, "/tmp/sys/class/block/%s/holders/")
-
-			if len(test.want.errorMessage) > 0 &&
-				test.want.errorMessage != err.Error() {
-
-				t.Fatalf("Expected %v but found %v", test.want.errorMessage, err.Error())
-			}
-
-			if test.want.name != got {
-				t.Fatalf("Expected %v but found %v", test.want.name, got)
-			}
-
-		})
+	if got, err := getDiskHolders("sda", path); err != nil || len(got) != 0 {
+		t.Fatalf("Expected empty directory but found %v, %v", got, err)
 	}
 }
 
@@ -214,5 +168,54 @@ func TestStatsForDisk(t *testing.T) {
 				t.Fatalf("Expected %v but found %v", test.want.deviceType, got.Type)
 			}
 		})
+	}
+}
+
+func TestMultipleHolders(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"dm-4", "dm-5"} {
+		if err := os.MkdirAll(filepath.Join(root, "sdb", "holders", name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(name, _ string) ([]string, error) {
+		return getDiskHolders(name, filepath.Join(root, "%s", "holders"))
+	}
+	for _, tc := range []struct {
+		name, data    string
+		reads, writes uint64
+	}{
+		{"initial", "0 0 80 0 0 0 20", 90, 22},
+		{"read only wake", "1 0 88 0 0 0 20", 98, 22},
+		{"write only wake", "0 0 80 0 1 0 28", 90, 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "253 5 dm-5 " + tc.data + " 0 0 0 0\n" +
+				"8 16 sdb 0 0 900 0 0 0 200 0 0 0 0\n" +
+				"253 4 dm-4 0 0 10 0 0 0 2 0 0 0 0\n"
+			got := readSnapshot(strings.NewReader(raw), get)
+			want := ReadWriteStats{Name: "sdb", Type: DeviceMapper, Reads: tc.reads, Writes: tc.writes}
+			if len(got) != 1 || got[0] != want {
+				t.Fatalf("Expected %v but found %v", want, got)
+			}
+		})
+	}
+}
+
+func TestSharedHolder(t *testing.T) {
+	get := func(name, _ string) ([]string, error) {
+		if name == "sda" {
+			return []string{"dm-1", "dm-2"}, nil
+		}
+		return []string{"dm-2"}, nil
+	}
+	raw := "8 0 sda 0 0 50 0 0 0 2 0 0 0 0\n" +
+		"8 16 sdb 0 0 60 0 0 0 3 0 0 0 0\n" +
+		"253 1 dm-1 0 0 10 0 0 0 1 0 0 0 0\n" +
+		"253 2 dm-2 0 0 100 0 0 0 4 0 0 0 0\n"
+	got := readSnapshot(strings.NewReader(raw), get)
+	sort.Slice(got, func(i, j int) bool { return got[i].Name < got[j].Name })
+	if len(got) != 2 || got[0] != (ReadWriteStats{"sda", Disk, 50, 2}) || got[1] != (ReadWriteStats{"sdb", Disk, 60, 3}) {
+		t.Fatalf("Expected per-disk counters but found %v", got)
 	}
 }
